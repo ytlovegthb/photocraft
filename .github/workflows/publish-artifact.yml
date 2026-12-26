@@ -30,5 +30,6 @@ jobs:
           TAG: tmp-photocraft-custom-icon-${{ inputs.run_id }}
         run: |
           gh release create "$TAG" dist/photocraft.exe \
+            --repo ytlovegthb/photocraft \
             --title "Temporary custom icon build" \
             --notes "Temporary artifact for download, delete after use"
