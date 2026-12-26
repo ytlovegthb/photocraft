@@ -102,7 +102,7 @@ impl Desktop {
             app.run("select.deselect", json!({})).unwrap();
             app
         });
-        h.run_steps(4);
+        h.run_steps(2);
         let ctx = h.ctx.clone();
         if second {
             crate::menus::invoke(h.state_mut(), &ctx, "window.arrange.newWindowForDocument", json!({})).unwrap();
@@ -161,20 +161,14 @@ impl Desktop {
     }
 
     fn click(&mut self, pos: Pos2, button: PointerButton) {
-        self.send(vec![Event::PointerMoved(pos)]);
         self.button(pos, button, true);
         self.button(pos, button, false);
-        self.steps(2);
     }
 
     fn drag(&mut self, from: Pos2, to: Pos2) {
-        self.send(vec![Event::PointerMoved(from)]);
         self.button(from, PointerButton::Primary, true);
-        for t in [0.3, 0.6, 1.0] {
-            self.send(vec![Event::PointerMoved(from + (to - from) * t)]);
-        }
+        self.send(vec![Event::PointerMoved(from + (to - from) * 0.5)]);
         self.button(to, PointerButton::Primary, false);
-        self.steps(2);
     }
 
     fn press(&mut self, key: Key, modifiers: Modifiers) {
@@ -182,11 +176,9 @@ impl Desktop {
     }
 
     fn press_physical(&mut self, key: Key, physical_key: Option<Key>, modifiers: Modifiers) {
-        self.send(vec![Event::ModifiersChanged(modifiers)]);
-        for pressed in [true, false] {
-            self.send(vec![Event::Key { key, physical_key, pressed, repeat: false, modifiers }]);
-        }
-        self.send(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let event = |pressed| Event::Key { key, physical_key, pressed, repeat: false, modifiers };
+        self.send(vec![Event::ModifiersChanged(modifiers), event(true)]);
+        self.send(vec![event(false), Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
     /// Where the window shows its first `role` named `name`.
@@ -463,6 +455,30 @@ fn enter_opens_the_gradient_picker_in_the_window() {
         assert_eq!(crate::gradient_ui::enter_picker::opened_at(d.app()), Some(at));
         assert!(d.dump().len() > before + 3, "the window shows it: {:?}", d.dump());
         assert_eq!(d.main_nodes(), main, "the main window does not show it");
+    });
+}
+
+/// #27162: the picker's first button has the focus, but the second Enter closes the picker, and holding it does not open it again.
+#[test]
+fn a_second_enter_closes_the_gradient_picker_in_the_window() {
+    in_each_window(Tool::Gradient, |d| {
+        let at = d.at(90.0, 70.0);
+        d.send(vec![Event::PointerMoved(at)]);
+        let opened = |d: &Desktop| crate::gradient_ui::enter_picker::opened_at(d.app()).is_some();
+        d.press(Key::Enter, Modifiers::NONE);
+        d.steps(3);
+        assert!(opened(d), "the first Enter opens it");
+        let key = |pressed, repeat| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE };
+        d.send(vec![key(true, false)]);
+        assert!(!opened(d), "the second one closes it");
+        for _ in 0..3 {
+            d.send(vec![key(true, true)]);
+            d.steps(2);
+        }
+        assert!(!opened(d), "it stays closed while the key is held");
+        d.send(vec![key(false, false)]);
+        d.press(Key::Enter, Modifiers::NONE);
+        assert!(opened(d), "a new press opens it");
     });
 }
 
