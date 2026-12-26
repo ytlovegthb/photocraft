@@ -1,8 +1,9 @@
 use super::sampling::{AllLayers, sample_all_layers};
 use super::{
-    BlendMode, BrushSettings, Document, EngineError, Footprint, IndexedParallelIterator, LayerId, ParallelIterator, ParallelSliceMut, PixelFormat, PointBounds,
-    Rect, Region, Result, Session, Smudge, Stroke, StrokePoint, Surface, ToneRange, Value, alpha_index, apply_dab_stroke, bad, damage_json, dodge_burn, flag,
-    from_rgba_into, has_pixel_layer, json, local_sharpen, num, parse_blend, parse_brush_timed, reject_huge_stroke, run_stroke, sponge, string, to_rgba,
+    BlendMode, BrushSettings, Document, EngineError, Footprint, IndexedParallelIterator, IntoParallelRefMutIterator, LayerId, ParallelIterator,
+    ParallelSliceMut, PixelFormat, PointBounds, Rect, Region, Result, Session, Smudge, Stroke, StrokePoint, Surface, ToneRange, Value, alpha_index,
+    apply_dab_stroke, bad, damage_json, dodge_burn, flag, from_rgba_into, has_pixel_layer, json, local_sharpen, num, parse_blend, parse_brush_timed,
+    reject_huge_stroke, run_stroke, sponge, string, to_rgba,
 };
 // `smudge_mode_tests` builds a stroke through the entry point that takes no times.
 #[cfg(test)]
@@ -103,29 +104,50 @@ impl ProtectDetailShares {
     }
 }
 
+/// Whether a dab over `r` is big enough to tone its rows on all cores: for a small one waking the
+/// threads costs more than they save.
+fn worth_threads(r: Rect) -> bool {
+    r.width() as usize * r.height() as usize >= 128 * 128
+}
+
 /// Apply an RGB colour transform `f(rgb, strength)` to each covered pixel of a dab (through straight
 /// RGBA, so it works for Gray/CMYK/Lab too; untouched pixels are never round-tripped).
-fn color_dab(fmt: &PixelFormat, work: &mut Region, fp: &Footprint, strength: impl Fn(f32) -> f32, f: impl Fn([f32; 3], f32) -> [f32; 3]) {
+fn color_dab(fmt: &PixelFormat, work: &mut Region, fp: &Footprint, strength: impl Fn(f32) -> f32 + Sync, f: impl Fn([f32; 3], f32) -> [f32; 3] + Sync) {
     let r = fp.rect.intersect(&work.rect);
-    let n = fmt.channels();
-    let mut enc = [0.0f32; 8];
-    for y in r.y0..r.y1 {
+    if r.is_empty() {
+        return;
+    }
+    let (n, a) = (fmt.channels(), alpha_index(fmt));
+    let (x0, stride) = (work.rect.x0, work.width() * n);
+    let top = (r.y0 - work.rect.y0) as usize * stride;
+    let rows = &mut work.data[top..top + r.height() as usize * stride];
+    let row = |(row, line): (usize, &mut [f32])| {
+        let mut enc = [0.0f32; 8];
         for x in r.x0..r.x1 {
-            let k = strength(fp.at(x, y));
+            let k = strength(fp.at(x, r.y0 + row as i32));
             if k <= 0.0 {
                 continue;
             }
-            let px = work.px_mut(x, y);
+            let i = (x - x0) as usize * n;
+            let px = &mut line[i..i + n];
             let rgba = to_rgba(fmt, px);
             let o = f([rgba[0], rgba[1], rgba[2]], k);
             from_rgba_into(fmt, [o[0], o[1], o[2], rgba[3]], &mut enc);
-            let a = alpha_index(fmt);
             for c in 0..n {
                 if Some(c) != a {
                     px[c] = enc[c];
                 }
             }
         }
+    };
+    // The CMYK profile is thread-local: each task enters the caller's, so a row converts the same
+    // on whichever worker it lands (and not through a profile another task left active there).
+    let cmyk = photocraft_color::convert::active_cmyk_space();
+    let row = |item: (usize, &mut [f32])| photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || row(item));
+    if worth_threads(r) {
+        rows.par_chunks_mut(stride).enumerate().for_each(row);
+    } else {
+        rows.chunks_mut(stride).enumerate().for_each(row);
     }
 }
 
@@ -168,15 +190,6 @@ fn lab_chroma_dab(work: &mut Region, fp: &Footprint, spacing: f32) {
 /// Dense cells rather than a map per pixel: a map lookup per covered pixel made long strokes with
 /// large brushes over ten times slower.
 const TONE_CELL: i32 = 64;
-
-/// The cells `r` overlaps: each one's key, its whole rect and the part of `r` in it.
-fn tone_cells(r: Rect) -> impl Iterator<Item = ((i32, i32), Rect, Rect)> {
-    let rows = if r.is_empty() { 0..0 } else { r.y0.div_euclid(TONE_CELL)..(r.y1 - 1).div_euclid(TONE_CELL) + 1 };
-    rows.flat_map(move |cy| (r.x0.div_euclid(TONE_CELL)..(r.x1 - 1).div_euclid(TONE_CELL) + 1).map(move |cx| (cx, cy))).map(move |(cx, cy)| {
-        let cr = Rect::new(cx * TONE_CELL, cy * TONE_CELL, cx * TONE_CELL + TONE_CELL, cy * TONE_CELL + TONE_CELL);
-        ((cx, cy), cr, r.intersect(&cr))
-    })
-}
 
 /// Write the colour `c` to the pixel `px`, leaving any alpha channel as it is.
 fn put_colour(fmt: &PixelFormat, px: &mut [f32], c: [f32; 3]) {
@@ -237,7 +250,7 @@ fn build_up_stroke(
     later: Option<BoxedTone>,
     least: f32,
     past_limit: bool,
-    toned: impl Fn([f32; 3]) -> [f32; 3] + Send + 'static,
+    toned: impl Fn([f32; 3]) -> [f32; 3] + Send + Sync + 'static,
 ) -> DabEffect {
     /// A touched pixel. The colour is kept here, not read back from the working pixels, so a CMYK or
     /// Lab pixel doesn't drift by a conversion per dab.
@@ -249,64 +262,139 @@ fn build_up_stroke(
         limit: [f32; 3],
         step: [f32; 3],
     }
+    /// A row of cells (its y in cells, first working row, cells by x) and the working rows it covers.
+    type Band<'a> = (i32, i32, Vec<(i32, Vec<Px>)>, &'a mut [f32]);
     const UNTOUCHED: Px = Px { cov: -1.0, now: [0.0; 3], limit: [0.0; 3], step: [0.0; 3] };
     let mut cells: std::collections::HashMap<(i32, i32), Vec<Px>> = std::collections::HashMap::new();
     // Closer to the limit than this is at the limit, so later dabs have nothing to do there: less
     // than a 16-bit level, and nothing in a float document, which stores finer steps.
     let done = if fmt.sample == SampleType::F32 { 0.0 } else { 1e-5 };
-    let mut last_center: Option<photocraft_geom::Point> = None;
+    let n = fmt.channels();
+    // The previous call's centre, dab index, rect and whether it was a repeat.
+    let mut last: Option<(photocraft_geom::Point, usize, Rect, bool)> = None;
     Box::new(move |work, fp| {
-        let repeat = last_center.replace(fp.dab.center) == Some(fp.dab.center) && !fp.dab.timed;
-        for (key, cr, part) in tone_cells(fp.rect.intersect(&work.rect)) {
-            let cell = cells.entry(key).or_insert_with(|| vec![UNTOUCHED; (TONE_CELL * TONE_CELL) as usize]);
-            for y in part.y0..part.y1 {
-                for x in part.x0..part.x1 {
-                    let add = fp.at(x, y).clamp(0.0, 1.0);
-                    if add <= 0.0 {
-                        continue;
-                    }
-                    let Some(p) = cell.get_mut(((y - cr.y0) * TONE_CELL + (x - cr.x0)) as usize) else { continue };
-                    let mut step = p.step;
-                    let first = p.cov < 0.0;
-                    if first {
-                        let o = to_rgba(&fmt, work.px(x, y));
-                        let o = [o[0], o[1], o[2]];
-                        let (t, l) = (toned(o), limit(o));
-                        let next = later.as_ref().map(|later| later(o));
-                        *p = Px { cov: 0.0, now: o, ..UNTOUCHED };
-                        for c in 0..3 {
-                            (p.limit[c], step[c]) = build_up_step(o[c], t[c], l[c]);
-                            p.step[c] = next.map_or(step[c], |next| build_up_step(o[c], next[c], l[c]).1.max(step[c])).max(least);
+        // A call on the same dab (index and centre) as the one before that covers none of its pixels
+        // is another piece of that dab laid apart (the large-dab rows tests do): it is a repeat of
+        // the centre just as that piece was. A whole dab on the same centre always overlaps the one
+        // before it.
+        let piece = last.is_some_and(|(c, i, r, _)| c == fp.dab.center && i == fp.index && r.intersect(&fp.rect).is_empty());
+        let repeat = match last {
+            Some((_, _, _, repeat)) if piece => repeat,
+            Some((c, ..)) => c == fp.dab.center && !fp.dab.timed,
+            None => false,
+        };
+        last = Some((fp.dab.center, fp.index, fp.rect, repeat));
+        let r = fp.rect.intersect(&work.rect);
+        if r.is_empty() {
+            return;
+        }
+        let (x0, stride) = (work.rect.x0, work.width() * n);
+        let len = (TONE_CELL * TONE_CELL) as usize;
+        // One row of cells and the working rows it covers per task: a pixel reads and writes only
+        // its own place in both. The cells are out of the map meanwhile.
+        let mut rest = &mut work.data[(r.y0 - work.rect.y0) as usize * stride..];
+        let mut bands = Vec::new();
+        for cy in r.y0.div_euclid(TONE_CELL)..=(r.y1 - 1).div_euclid(TONE_CELL) {
+            let y0 = r.y0.max(cy * TONE_CELL);
+            let (lines, tail) = rest.split_at_mut((r.y1.min(cy * TONE_CELL + TONE_CELL) - y0) as usize * stride);
+            rest = tail;
+            let row: Vec<_> = (r.x0.div_euclid(TONE_CELL)..=(r.x1 - 1).div_euclid(TONE_CELL))
+                .map(|cx| (cx, cells.remove(&(cx, cy)).unwrap_or_else(|| vec![UNTOUCHED; len])))
+                .collect();
+            bands.push((cy, y0, row, lines));
+        }
+        let tone_band = |(cy, y0, row, lines): &mut Band| {
+            for (cx, cell) in row {
+                let cr = Rect::new(*cx * TONE_CELL, *cy * TONE_CELL, *cx * TONE_CELL + TONE_CELL, *cy * TONE_CELL + TONE_CELL);
+                let part = r.intersect(&cr);
+                for y in part.y0..part.y1 {
+                    for x in part.x0..part.x1 {
+                        let add = fp.at(x, y).clamp(0.0, 1.0);
+                        if add <= 0.0 {
+                            continue;
                         }
-                    }
-                    let cov = p.cov;
-                    p.cov += add * (1.0 - cov);
-                    let from = p.now;
-                    let held = (past_limit && fp.dab.timed && !first).then(|| toned(from));
-                    for c in 0..3 {
-                        if let Some(t) = held {
-                            let (d, left) = ((t[c] - from[c]) * add, p.limit[c] - from[c]);
-                            // Not a number for an infinite channel, which stays as it is.
-                            if d.is_finite() && d != 0.0 {
-                                p.now[c] = from[c] + d;
-                                if d * left <= 0.0 || d.abs() > left.abs() {
-                                    p.limit[c] = p.now[c];
-                                }
+                        let Some(p) = cell.get_mut(((y - cr.y0) * TONE_CELL + (x - cr.x0)) as usize) else { continue };
+                        let at = (y - *y0) as usize * stride + (x - x0) as usize * n;
+                        let px = &mut lines[at..at + n];
+                        let mut step = p.step;
+                        let first = p.cov < 0.0;
+                        if first {
+                            let o = to_rgba(&fmt, px);
+                            let o = [o[0], o[1], o[2]];
+                            let (t, l) = (toned(o), limit(o));
+                            let next = later.as_ref().map(|later| later(o));
+                            *p = Px { cov: 0.0, now: o, ..UNTOUCHED };
+                            for c in 0..3 {
+                                (p.limit[c], step[c]) = build_up_step(o[c], t[c], l[c]);
+                                p.step[c] = next.map_or(step[c], |next| build_up_step(o[c], next[c], l[c]).1.max(step[c])).max(least);
                             }
-                            continue;
                         }
-                        // Also keeps an infinite channel of a float document as it is.
-                        if from[c] == p.limit[c] {
-                            continue;
+                        let cov = p.cov;
+                        p.cov += add * (1.0 - cov);
+                        let from = p.now;
+                        let held = (past_limit && fp.dab.timed && !first).then(|| toned(from));
+                        for c in 0..3 {
+                            if let Some(t) = held {
+                                let (d, left) = ((t[c] - from[c]) * add, p.limit[c] - from[c]);
+                                // Not a number for an infinite channel, which stays as it is.
+                                if d.is_finite() && d != 0.0 {
+                                    p.now[c] = from[c] + d;
+                                    if d * left <= 0.0 || d.abs() > left.abs() {
+                                        p.limit[c] = p.now[c];
+                                    }
+                                }
+                                continue;
+                            }
+                            // Also keeps an infinite channel of a float document as it is.
+                            if from[c] == p.limit[c] {
+                                continue;
+                            }
+                            let share = if repeat { step[c] * (p.cov - cov) / (1.0 - step[c] * cov).max(1e-6) } else { step[c] * add };
+                            p.now[c] = from[c] + (p.limit[c] - from[c]) * share;
+                            if share >= 1.0 || (p.limit[c] - p.now[c]).abs() < done {
+                                p.now[c] = p.limit[c];
+                            }
                         }
-                        let share = if repeat { step[c] * (p.cov - cov) / (1.0 - step[c] * cov).max(1e-6) } else { step[c] * add };
-                        p.now[c] = from[c] + (p.limit[c] - from[c]) * share;
-                        if share >= 1.0 || (p.limit[c] - p.now[c]).abs() < done {
-                            p.now[c] = p.limit[c];
+                        if p.now != from {
+                            put_colour(&fmt, px, p.now);
                         }
                     }
-                    if p.now != from {
-                        put_colour(&fmt, work.px_mut(x, y), p.now);
+                }
+            }
+        };
+        // The CMYK profile is thread-local: each band enters the caller's, so a row converts the
+        // same on whichever worker it lands (and not through a profile another task left active).
+        let cmyk = photocraft_color::convert::active_cmyk_space();
+        let tone_band = |band: &mut Band| photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || tone_band(band));
+        if worth_threads(r) {
+            bands.par_iter_mut().for_each(tone_band);
+        } else {
+            bands.iter_mut().for_each(tone_band);
+        }
+        for (cy, _, row, _) in bands {
+            cells.extend(row.into_iter().map(|(cx, cell)| ((cx, cy), cell)));
+        }
+    })
+}
+
+/// `effect` for the target of `p`: a spot channel or Multichannel ink stores ink (1 = solid), so Dodge
+/// and Burn get its tone, or Burn would take ink away and lighten it (#33245). A pixel the dab leaves
+/// alone keeps its stored value exactly.
+fn on_target_tone(tool: &DabTool, doc: &Document, p: &Value, mut effect: DabEffect) -> DabEffect {
+    if !matches!(tool, DabTool::Tone { .. }) || !crate::channel_cmds::is_spot_target(doc, p) {
+        return effect;
+    }
+    Box::new(move |work, fp| {
+        let mut before = work.crop(fp.rect);
+        before.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+        let mut tone = before.clone();
+        effect(&mut tone, fp);
+        let r = tone.rect;
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                for ((ink, new), old) in work.px_mut(x, y).iter_mut().zip(tone.px(x, y)).zip(before.px(x, y)) {
+                    if new != old {
+                        *ink = 1.0 - new;
                     }
                 }
             }
@@ -341,7 +429,7 @@ const MEASURED_SINGLE_CHANNEL_EXPOSURE: f32 = 0.5;
 const MEASURED_LINEAR_EXPOSURE: f32 = 0.5;
 
 /// A tone curve of [`build_up_stroke`]: the limit of a stroke, or what sets the share of its later dabs.
-type BoxedTone = Box<dyn Fn([f32; 3]) -> [f32; 3] + Send>;
+type BoxedTone = Box<dyn Fn([f32; 3]) -> [f32; 3] + Send + Sync>;
 
 /// What one Dodge or Burn dab at 100 % Exposure does to a colour in `fmt`: the limit of a stroke's
 /// build-up, dragged (#12681, #12664) or, for Burn, held with Airbrush on (#12665). At 100 % the
@@ -960,7 +1048,7 @@ pub(super) fn dab_cmd(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
             return Ok(l.bounds);
         }
         let fmt = surf.format();
-        let mut effect = tool.effect(fmt, stroke.brush.spacing, airbrush);
+        let mut effect = on_target_tone(&tool, pre, p, tool.effect(fmt, stroke.brush.spacing, airbrush));
         let mut sampler = all.then(|| AllLayers::new(pre, fmt));
         apply_dab_stroke(surf, &stroke, sel, lock, tool.neighborhood().halo(), |work, fp| match &mut sampler {
             Some(all) => all.dab(work, fp, |w, f| effect(w, f)),
@@ -1101,8 +1189,21 @@ pub struct LiveDab {
     /// #12682, #12665), so its points keep the time the canvas gave them.
     airbrush: bool,
     point_bounds: PointBounds,
+    /// The rendered extent so far and the generator it is measured with, for the commands that
+    /// refuse a stroke by that extent ([`commit_admits_extent`]), so the preview does too.
+    extent: Option<(photocraft_paint::dynamics::DabGenerator, Rect)>,
     /// Keeps point timestamps (`timed_points`): Dodge Airbrush and Smudge with Spacing off.
     timed: bool,
+}
+
+/// Whether the commit of `cmd` reads the pen's tilt from its points, so its preview must too.
+fn commit_reads_tilt(cmd: &str) -> bool {
+    matches!(cmd, "paint.colorReplacement" | "paint.backgroundEraser")
+}
+
+/// Whether the commit of `cmd` refuses a stroke by its rendered extent (`reject_huge_extent`).
+fn commit_admits_extent(cmd: &str) -> bool {
+    commit_reads_tilt(cmd) || matches!(cmd, "paint.dodge" | "paint.burn" | "paint.sponge" | "paint.blur" | "paint.sharpen" | "paint.smudge")
 }
 
 impl LiveDab {
@@ -1121,8 +1222,9 @@ impl LiveDab {
         let (stroke, id) = parse_brush_timed(s, p, cmd, timed)?;
         let (tool, _) = DabTool::parse(s, cmd, p, &stroke)?;
         let (neighborhood, spacing, brush) = (tool.neighborhood(), stroke.brush.spacing, Box::new(stroke.brush.clone()));
-        let effect = tool.clone();
-        let mut live = Self::with_neighborhood(s, cmd, p, stroke, id, neighborhood, |pre| effect.effect(pre.format(), spacing, airbrush))?;
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        let effect = |pre: &Surface| on_target_tone(&tool, doc, p, tool.effect(pre.format(), spacing, airbrush));
+        let mut live = Self::with_neighborhood(s, cmd, p, stroke, id, neighborhood, effect)?;
         live.tool = Some((tool, brush));
         Ok(live)
     }
@@ -1205,12 +1307,17 @@ impl LiveDab {
         // The commit's spacing rule: half a tip apart with Limits Contiguous only (#18099).
         let limits = p.get("limits").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(photocraft_paint::replace::Limits::Contiguous);
         let half_tip = cmd == "paint.backgroundEraser" && photocraft_paint::retouch::background_eraser_half_tip(limits);
+        // The commit measures a Background Eraser stroke at the plain spacing.
+        let mut measured = generator.clone();
         let generator = match cmd {
             "paint.backgroundEraser" if half_tip => generator.for_background_eraser(),
             // The commit leaves the stroke's very end open (#12524).
             "paint.colorReplacement" => generator.for_color_replacement(),
             _ => generator,
         };
+        if cmd == "paint.colorReplacement" {
+            measured = generator.clone();
+        }
         let mut live = Self {
             doc: std::sync::Arc::new(doc),
             cmd: cmd.into(),
@@ -1238,6 +1345,7 @@ impl LiveDab {
             points: Vec::new(),
             airbrush: airbrush_build_up(cmd, &stroke.brush),
             point_bounds: PointBounds::EMPTY,
+            extent: commit_admits_extent(cmd).then_some((measured, Rect::EMPTY)),
             timed: timed_points(cmd, &stroke.brush),
         };
         live.push(&stroke.points)?;
@@ -1316,8 +1424,9 @@ impl LiveDab {
     /// Render more points; returns the rectangle that changed.
     /// Invalid coordinates reject the whole batch without changing the preview.
     /// The position and pressure of `pts` are used, and - for a Dodge or Burn stroke with Airbrush
-    /// build-up on (#12682, #12665) or Smudge with Spacing off (#23527) - their times; no stroke
-    /// takes the tilt or rotation.
+    /// build-up on (#12682, #12665) or Smudge with Spacing off (#23527) - their times. Color
+    /// Replacement and the Background Eraser also take the tilt, as their commits do; no other
+    /// stroke does, and none the rotation.
     pub fn push(&mut self, pts: &[StrokePoint]) -> Result<Rect> {
         let damage = self.push_inner(pts)?;
         if let Some(colors) = self.colors {
@@ -1327,14 +1436,35 @@ impl LiveDab {
         Ok(damage)
     }
 
+    /// `extent` grown by `pts`, or the error the commit would give for the stroke ending there.
+    pub(super) fn admit_extent(&self, pts: &[StrokePoint]) -> Result<Option<(photocraft_paint::dynamics::DabGenerator, Rect)>> {
+        let Some((generator, extent)) = &self.extent else { return Ok(None) };
+        let (mut generator, mut dabs, mut dual) = (generator.clone(), Vec::new(), Vec::new());
+        let grow = |r: Rect, dabs: &[photocraft_paint::Dab]| dabs.iter().fold(r, |r, d| r.union(&self.ctx.dab_rect(d, false)));
+        generator.push(pts, &mut dabs, &mut dual);
+        let extent = grow(*extent, &dabs);
+        dabs.clear();
+        generator.clone().finish(&mut dabs, &mut dual);
+        let whole = grow(extent, &dabs);
+        let halo = u64::from(self.neighborhood.halo().unsigned_abs()).saturating_mul(2);
+        if !whole.is_empty() {
+            let area = u64::from(whole.width()).saturating_add(halo).saturating_mul(u64::from(whole.height()).saturating_add(halo));
+            super::reject_huge_area(&self.cmd, area, super::MAX_STROKE_PIXELS)?;
+        }
+        Ok(Some((generator, extent)))
+    }
+
     fn push_inner(&mut self, pts: &[StrokePoint]) -> Result<Rect> {
         crate::brush_cmds::check_coords(pts, &self.cmd)?;
+        let keeps_tilt = commit_reads_tilt(&self.cmd);
         // Keep each point's time only for commands that parse times (`self.timed`), so live
         // previews and commits agree for every `LiveDab` caller (#12682, #23527).
         let pts: Vec<_> = pts
             .iter()
             .map(|q| StrokePoint {
                 pressure_present: q.pressure_present,
+                tilt_x: if keeps_tilt { q.tilt_x } else { 0.0 },
+                tilt_y: if keeps_tilt { q.tilt_y } else { 0.0 },
                 time: if self.timed { q.time } else { 0.0 },
                 ..StrokePoint::new(q.x, q.y, q.pressure)
             })
@@ -1344,6 +1474,7 @@ impl LiveDab {
             let mut grown = self.point_bounds;
             grown.add(&pts);
             grown.reject_huge(&self.cmd, &self.ctx.brush)?;
+            self.extent = self.admit_extent(&pts)?;
             self.point_bounds = grown;
         }
         self.points.extend_from_slice(&pts);
@@ -1481,6 +1612,10 @@ mod dodge_grayscale_tests;
 mod dodge_32bit_linear_tests;
 
 #[cfg(test)]
+#[path = "burn_multichannel_tests.rs"]
+mod burn_multichannel_tests;
+
+#[cfg(test)]
 #[path = "burn_32bit_linear_tests.rs"]
 mod burn_32bit_linear_tests;
 
@@ -1507,3 +1642,7 @@ mod blur_32bit_linear_tests;
 #[cfg(test)]
 #[path = "sharpen_mode_tests.rs"]
 mod sharpen_mode_tests;
+
+#[cfg(test)]
+#[path = "large_dab_rows_tests.rs"]
+mod large_dab_rows_tests;
