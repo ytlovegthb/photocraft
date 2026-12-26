@@ -14,7 +14,10 @@ jobs:
     runs-on: windows-latest
     env:
       PHOTOCRAFT_REQUIRE_WINRES: "1"
-      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+      CRAFT_FONTS_REQUIRED: "1"
+      CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
+      CRAFT_I18N_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,6 +27,16 @@ jobs:
           repository: storytold/photocraft
           ref: v0.24.6
           path: src
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+          path: craft-fonts
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          ref: e56d26244bbac099bfd42e23fb12f78a4be418a7
+          path: craft-i18n
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
