@@ -602,7 +602,7 @@ pub(super) fn load_files_into_stack(s: &mut Session, p: &Value) -> Result<Value>
         let smart = crate::smart_cmds::layers_to_smart(&stack, &top_layer_name(&layers), layers)?;
         stack.layers = vec![smart].into();
     }
-    let i = s.add_document(stack, None);
+    let i = s.add_unsaved_document(stack);
     if align {
         s.execute("select.allLayers", json!({}))?;
         // Two files: the bottom layer, now the last file, is the reference (measured, #13995). Three or more
@@ -676,6 +676,10 @@ pub(super) fn flatten_all_effects(s: &mut Session) -> Result<Value> {
         for id in walk_ids(doc) {
             let Some(l) = doc.layer(id) else { continue };
             if !has_live_effects(l) || matches!(l.content, LayerContent::Group(_) | LayerContent::Adjustment(_)) {
+                continue;
+            }
+            // The baked effects would widen the shape that the layers above are clipped to (#30004).
+            if crate::clip_group::clipped_to(doc, id).iter().any(|&clipped| doc.layer(clipped).is_some_and(|l| l.visible)) {
                 continue;
             }
             // The pixel and vector masks stay on the layer (baking must not destroy them), so the
