@@ -1,0 +1,47 @@
+name: Build custom icon exe
+
+on:
+  push:
+    paths:
+      - 'custom-icon/*.b64'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PHOTOCRAFT_REQUIRE_WINRES: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fork
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/photocraft
+          ref: v0.24.6
+          path: src
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Generate icons
+        run: |
+          python -m pip install --quiet pillow
+          python fork/custom-icon/generate.py fork/custom-icon src
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+      - name: Build
+        working-directory: src
+        run: cargo build --release --locked -p photocraft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photocraft-custom-icon
+          path: src/target/release/photocraft.exe
+          if-no-files-found: error
